@@ -1,0 +1,112 @@
+---
+- name: Désinstaller GitLab et nettoyer le système
+  hosts: gitlab_servers
+  become: yes
+  vars:
+    gitlab_base_dir: "/opt/gitlab"
+
+  tasks:
+    - name: Afficher un avertissement
+      debug:
+        msg:
+          - "================================================"
+          - "ATTENTION : Ce playbook va supprimer GitLab"
+          - "et toutes ses données de manière IRRÉVERSIBLE !"
+          - "================================================"
+          - ""
+          - "Les actions suivantes seront effectuées :"
+          - "  - Arrêt et suppression des conteneurs GitLab"
+          - "  - Suppression de tous les volumes et données"
+          - "  - Suppression des scripts de sauvegarde"
+          - "  - Suppression des tâches cron"
+          - ""
+          - "Appuyez sur Ctrl+C puis A pour annuler"
+          - "ou attendez 10 secondes pour continuer..."
+
+    - name: Pause pour permettre l'annulation
+      pause:
+        seconds: 10
+
+    - name: Vérifier si Docker Compose v2 est disponible
+      command: docker compose version
+      register: docker_compose_v2
+      failed_when: false
+      changed_when: false
+
+    - name: Arrêter et supprimer les conteneurs GitLab (v2)
+      command: docker compose down -v
+      args:
+        chdir: "{{ gitlab_base_dir }}"
+      when: docker_compose_v2.rc == 0
+      ignore_errors: yes
+
+    - name: Arrêter et supprimer les conteneurs GitLab (legacy)
+      command: docker-compose down -v
+      args:
+        chdir: "{{ gitlab_base_dir }}"
+      when: docker_compose_v2.rc != 0
+      ignore_errors: yes
+
+    - name: Supprimer les conteneurs GitLab orphelins
+      shell: |
+        docker rm -f gitlab gitlab-runner 2>/dev/null || true
+      ignore_errors: yes
+
+    - name: Supprimer les volumes Docker GitLab
+      shell: |
+        docker volume ls -q | grep gitlab | xargs -r docker volume rm 2>/dev/null || true
+      ignore_errors: yes
+
+    - name: Supprimer le réseau Docker GitLab
+      shell: |
+        docker network rm gitlab_network 2>/dev/null || true
+      ignore_errors: yes
+
+    - name: Supprimer le répertoire GitLab
+      file:
+        path: "{{ gitlab_base_dir }}"
+        state: absent
+
+    - name: Supprimer le script de sauvegarde GitLab
+      file:
+        path: /usr/local/bin/gitlab-backup.sh
+        state: absent
+
+    - name: Supprimer la tâche cron de sauvegarde GitLab
+      cron:
+        name: "Sauvegarde quotidienne GitLab"
+        state: absent
+
+    - name: Supprimer les images Docker GitLab (optionnel)
+      shell: |
+        docker images | grep gitlab | awk '{print $3}' | xargs -r docker rmi -f 2>/dev/null || true
+      ignore_errors: yes
+      when: remove_docker_images | default(false) | bool
+
+    - name: Nettoyer les ressources Docker inutilisées
+      command: docker system prune -f
+      ignore_errors: yes
+
+    - name: Afficher le résumé de la désinstallation
+      debug:
+        msg:
+          - "================================================"
+          - "Désinstallation de GitLab terminée !"
+          - "================================================"
+          - ""
+          - "Les éléments suivants ont été supprimés :"
+          - "  ✓ Conteneurs GitLab et GitLab Runner"
+          - "  ✓ Volumes Docker associés"
+          - "  ✓ Répertoire {{ gitlab_base_dir }}"
+          - "  ✓ Script de sauvegarde"
+          - "  ✓ Tâche cron de sauvegarde"
+          - ""
+          - "Docker reste installé sur le système."
+          - ""
+          - "Pour supprimer également les images Docker :"
+          - "  ansible-playbook -i inventory-production.yml gitlab-uninstall-playbook.yml -e remove_docker_images=true"
+          - ""
+          - "AVERTISSEMENT : Toutes les données GitLab ont été"
+          - "définitivement supprimées. Assurez-vous d'avoir"
+          - "des sauvegardes si nécessaire."
+          - ""

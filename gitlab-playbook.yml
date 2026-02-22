@@ -1,0 +1,252 @@
+---
+- name: Déployer GitLab avec Docker Compose
+  hosts: gitlab_servers
+  become: yes
+  vars:
+    gitlab_base_dir: "/opt/gitlab"
+    gitlab_hostname: "192.168.1.119"
+    gitlab_external_url: "http://192.168.1.119"
+    gitlab_root_password: "Changeme"  # Changez ceci !
+    gitlab_timezone: "Europe/Paris"
+
+    # Limites de ressources (ajustez selon les specs de votre VM)
+    puma_workers: 2
+    sidekiq_concurrency: 10
+    postgresql_shared_buffers: "256MB"
+
+    # Configuration des sauvegardes
+    backup_keep_time: 604800  # 7 jours en secondes
+    
+  tasks:
+    - name: Installer les dépendances pour Debian/Ubuntu
+      apt:
+        name:
+          - ca-certificates
+          - curl
+          - gnupg
+          - python3-pip
+        state: present
+        update_cache: yes
+      when: ansible_os_family == "Debian"
+
+    - name: Installer les dépendances pour RHEL/Rocky/AlmaLinux
+      dnf:
+        name:
+          - ca-certificates
+          - curl
+          - gnupg2
+          - python3-pip
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: Ajouter le dépôt Docker pour Debian/Ubuntu
+      block:
+        - name: Créer le répertoire de clés
+          file:
+            path: /etc/apt/keyrings
+            state: directory
+            mode: '0755'
+
+        - name: Ajouter la clé GPG Docker
+          get_url:
+            url: https://download.docker.com/linux/{{ ansible_distribution | lower }}/gpg
+            dest: /etc/apt/keyrings/docker.asc
+            mode: '0644'
+
+        - name: Ajouter le dépôt Docker
+          apt_repository:
+            repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/{{ ansible_distribution | lower }} {{ ansible_distribution_release }} stable"
+            state: present
+            filename: docker
+      when: ansible_os_family == "Debian"
+
+    - name: Ajouter le dépôt Docker pour RHEL/Rocky/AlmaLinux
+      block:
+        - name: Ajouter le dépôt Docker
+          get_url:
+            url: https://download.docker.com/linux/centos/docker-ce.repo
+            dest: /etc/yum.repos.d/docker-ce.repo
+            mode: '0644'
+      when: ansible_os_family == "RedHat"
+
+    - name: Installer Docker sur Debian/Ubuntu
+      apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: yes
+      when: ansible_os_family == "Debian"
+
+    - name: Installer Docker sur RHEL/Rocky/AlmaLinux
+      dnf:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: Installer Docker Compose standalone (legacy)
+      get_url:
+        url: "https://github.com/docker/compose/releases/download/v2.24.0/docker-compose-linux-x86_64"
+        dest: /usr/local/bin/docker-compose
+        mode: '0755'
+
+    - name: Installer les modules Python Docker
+      pip:
+        name:
+          - docker
+          - docker-compose
+        state: present
+
+    - name: S'assurer que le service Docker est en cours d'exécution
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Créer le répertoire de base GitLab
+      file:
+        path: "{{ gitlab_base_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Créer les sous-répertoires GitLab
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+      loop:
+        - "{{ gitlab_base_dir }}/gitlab/config"
+        - "{{ gitlab_base_dir }}/gitlab/logs"
+        - "{{ gitlab_base_dir }}/gitlab/data"
+        - "{{ gitlab_base_dir }}/gitlab-runner/config"
+
+    - name: Copier docker-compose.yml
+      template:
+        src: templates/docker-compose.yml.j2
+        dest: "{{ gitlab_base_dir }}/docker-compose.yml"
+        mode: '0644'
+      notify: Redémarrer GitLab
+
+    - name: Créer la configuration initiale de GitLab
+      copy:
+        dest: "{{ gitlab_base_dir }}/gitlab/config/gitlab.rb"
+        content: |
+          # Fichier de configuration GitLab
+          # Ce fichier est géré par Ansible
+
+          external_url '{{ gitlab_external_url }}'
+
+          # Définir le mot de passe root initial (fonctionne uniquement au premier lancement)
+          gitlab_rails['initial_root_password'] = '{{ gitlab_root_password }}'
+
+          # Fuseau horaire
+          gitlab_rails['time_zone'] = '{{ gitlab_timezone }}'
+
+          # Configuration des sauvegardes
+          gitlab_rails['backup_keep_time'] = {{ backup_keep_time }}
+          gitlab_rails['backup_path'] = "/var/opt/gitlab/backups"
+
+          # Optimisation des performances
+          puma['worker_processes'] = {{ puma_workers }}
+          sidekiq['max_concurrency'] = {{ sidekiq_concurrency }}
+          postgresql['shared_buffers'] = "{{ postgresql_shared_buffers }}"
+
+          # Désactiver Prometheus pour économiser les ressources
+          prometheus_monitoring['enable'] = false
+        mode: '0600'
+      when: not (gitlab_base_dir + '/gitlab/config/gitlab.rb') is exists
+
+    - name: Vérifier si Docker Compose v2 est disponible
+      command: docker compose version
+      register: docker_compose_v2
+      failed_when: false
+      changed_when: false
+
+    - name: Démarrer GitLab avec Docker Compose (v2)
+      command: docker compose up -d
+      args:
+        chdir: "{{ gitlab_base_dir }}"
+      when: docker_compose_v2.rc == 0
+      register: gitlab_compose_v2
+
+    - name: Démarrer GitLab avec Docker Compose (legacy)
+      command: docker-compose up -d
+      args:
+        chdir: "{{ gitlab_base_dir }}"
+      when: docker_compose_v2.rc != 0
+      register: gitlab_compose_legacy
+
+    - name: Attendre que GitLab soit prêt
+      uri:
+        url: "{{ gitlab_external_url }}"
+        status_code: 200
+        validate_certs: no
+      register: result
+      until: result.status == 200
+      retries: 30
+      delay: 10
+      ignore_errors: yes
+
+    - name: Récupérer la version de GitLab
+      shell: docker exec gitlab cat /opt/gitlab/version-manifest.txt | grep gitlab-ce | awk '{print $2}'
+      register: gitlab_version
+      ignore_errors: yes
+      changed_when: false
+
+    - name: Afficher les informations d'accès à GitLab
+      debug:
+        msg:
+          - "================================================"
+          - "GitLab CE déployé avec succès !"
+          - "================================================"
+          - ""
+          - "Version GitLab : {{ gitlab_version.stdout | default('En cours de démarrage...') }}"
+          - ""
+          - "Accès Web : {{ gitlab_external_url }}"
+          - "SSH Git : ssh://git@{{ gitlab_hostname }}:2222"
+          - ""
+          - "Connexion :"
+          - "  Utilisateur : root"
+          - "  Mot de passe : {{ gitlab_root_password }}"
+          - ""
+          - "IMPORTANT : Changez le mot de passe root après la première connexion !"
+          - ""
+          - "Pour obtenir le mot de passe auto-généré (si vous n'en avez pas défini un) :"
+          - "  docker exec -it gitlab grep 'Password:' /etc/gitlab/initial_root_password"
+
+    - name: Créer le script de sauvegarde GitLab
+      copy:
+        dest: /usr/local/bin/gitlab-backup.sh
+        content: |
+          #!/bin/bash
+          # Script de sauvegarde GitLab
+          cd {{ gitlab_base_dir }}
+          docker exec -t gitlab gitlab-backup create
+        mode: '0755'
+
+    - name: Créer une tâche cron pour les sauvegardes GitLab
+      cron:
+        name: "Sauvegarde quotidienne GitLab"
+        minute: "0"
+        hour: "2"
+        job: "/usr/local/bin/gitlab-backup.sh >> /var/log/gitlab-backup.log 2>&1"
+        state: present
+
+  handlers:
+    - name: Redémarrer GitLab
+      shell: |
+        if docker compose version &>/dev/null; then
+          docker compose restart
+        else
+          docker-compose restart
+        fi
+      args:
+        chdir: "{{ gitlab_base_dir }}"

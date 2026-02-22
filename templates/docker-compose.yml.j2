@@ -1,0 +1,76 @@
+version: '3.8'
+
+services:
+  gitlab:
+    image: 'gitlab/gitlab-ce:latest'
+    container_name: gitlab
+    restart: always
+    hostname: '{{ gitlab_hostname }}'
+    environment:
+      GITLAB_OMNIBUS_CONFIG: |
+        # Configuration de l'URL externe
+        external_url '{{ gitlab_external_url }}'
+
+        # Configuration GitLab Rails
+        gitlab_rails['time_zone'] = '{{ gitlab_timezone }}'
+        gitlab_rails['backup_keep_time'] = {{ backup_keep_time }}
+
+        # Configuration email (optionnel - configurez selon vos besoins)
+        # gitlab_rails['smtp_enable'] = true
+        # gitlab_rails['smtp_address'] = "smtp.example.com"
+        # gitlab_rails['smtp_port'] = 587
+        # gitlab_rails['smtp_user_name'] = "user@example.com"
+        # gitlab_rails['smtp_password'] = "password"
+        # gitlab_rails['smtp_domain'] = "example.com"
+        # gitlab_rails['smtp_authentication'] = "login"
+        # gitlab_rails['smtp_enable_starttls_auto'] = true
+        # gitlab_rails['gitlab_email_from'] = 'gitlab@example.com'
+
+        # Container Registry (optionnel)
+        # registry_external_url 'http://registry.gitlab.homelab.local'
+
+        # Désactiver les services dont vous n'avez pas besoin pour économiser les ressources
+        prometheus_monitoring['enable'] = false
+
+        # Configuration Puma (serveur d'application)
+        puma['worker_processes'] = {{ puma_workers }}
+
+        # Configuration Sidekiq
+        sidekiq['max_concurrency'] = {{ sidekiq_concurrency }}
+
+        # Configuration PostgreSQL
+        postgresql['shared_buffers'] = "{{ postgresql_shared_buffers }}"
+        postgresql['max_worker_processes'] = 8
+
+        # Configuration Nginx
+        nginx['worker_processes'] = 2
+        nginx['worker_connections'] = 1024
+
+    ports:
+      - '80:80'
+      - '443:443'
+      - '2222:22'  # SSH pour les opérations Git (port 2222 sur l'hôte -> 22 dans le conteneur)
+    volumes:
+      - './gitlab/config:/etc/gitlab'
+      - './gitlab/logs:/var/log/gitlab'
+      - './gitlab/data:/var/opt/gitlab'
+    shm_size: '256m'
+    networks:
+      - gitlab_network
+
+  # Optionnel : GitLab Runner pour CI/CD
+  gitlab-runner:
+    image: 'gitlab/gitlab-runner:latest'
+    container_name: gitlab-runner
+    restart: always
+    volumes:
+      - './gitlab-runner/config:/etc/gitlab-runner'
+      - '/var/run/docker.sock:/var/run/docker.sock'
+    networks:
+      - gitlab_network
+    depends_on:
+      - gitlab
+
+networks:
+  gitlab_network:
+    driver: bridge
